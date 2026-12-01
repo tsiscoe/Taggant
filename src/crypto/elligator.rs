@@ -10,7 +10,7 @@
 //! Selecting randomly between $r_1$ and $r_2$ and padding the unused top 2 bits with CSPRNG
 //! entropy yields uniform 256-bit representatives `repr: [u8; 32]` with balanced $\varepsilon = \pm 1$.
 
-use rand::{CryptoRng, RngCore};
+use rand::{CryptoRng, Rng};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
@@ -65,9 +65,7 @@ pub fn elligator2_branch_sign(repr: &[u8; 32]) -> i8 {
 
 /// Sample an ephemeral X25519 keypair whose public key admits a uniform two-branch `Elligator2`
 /// representative `repr: [u8; 32]`.
-pub fn elligator2_generate_ephemeral<R: RngCore + CryptoRng>(
-    rng: &mut R,
-) -> (StaticSecret, [u8; 32]) {
+pub fn elligator2_generate_ephemeral<R: Rng + CryptoRng>(rng: &mut R) -> (StaticSecret, [u8; 32]) {
     let a = Fe25519::from_u64(CURVE_A);
     let neg_two = -Fe25519::TWO;
 

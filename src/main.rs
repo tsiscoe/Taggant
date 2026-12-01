@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use rand::rngs::OsRng;
 use tokio::sync::watch;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
@@ -188,7 +187,7 @@ fn main() -> Result<()> {
                     .public_key(),
             };
 
-            let mut rng = OsRng;
+            let mut rng = rand::rng();
             let minted = mint_canary(&mut rng, &pk, prof, &host_str, &path, &branch_str, epoch)?;
 
             if record && let Some(ref mut v) = maybe_vault {

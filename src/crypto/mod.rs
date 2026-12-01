@@ -16,8 +16,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng;
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -48,7 +47,7 @@ pub struct TaggantKeypair {
 impl TaggantKeypair {
     pub fn generate() -> Self {
         let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
+        rand::rng().fill_bytes(&mut raw);
         let autopsy_sk = StaticSecret::from(raw);
         raw.zeroize();
         let pub_key = PublicKey::from(&autopsy_sk);
@@ -172,7 +171,7 @@ impl MasterSeed {
 
 pub fn generate_salt() -> [u8; SALT_LEN] {
     let mut salt = [0u8; SALT_LEN];
-    OsRng.fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut salt);
     salt
 }
 
@@ -191,10 +190,11 @@ pub fn aead_encrypt(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Result
     let cipher = XChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| anyhow!("invalid XChaCha20-Poly1305 key"))?;
     let mut nonce_bytes = [0u8; XNONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = XNonce::from(nonce_bytes);
     let ct = cipher
         .encrypt(
-            XNonce::from_slice(&nonce_bytes),
+            &nonce,
             Payload {
                 msg: plaintext,
                 aad,
@@ -214,9 +214,11 @@ pub fn aead_decrypt(key: &[u8; KEY_LEN], aad: &[u8], blob: &[u8]) -> Result<Vec<
     }
     let cipher = XChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| anyhow!("invalid XChaCha20-Poly1305 key"))?;
+    let nonce = XNonce::try_from(&blob[..XNONCE_LEN])
+        .map_err(|_| anyhow!("invalid XChaCha20-Poly1305 nonce length"))?;
     cipher
         .decrypt(
-            XNonce::from_slice(&blob[..XNONCE_LEN]),
+            &nonce,
             Payload {
                 msg: &blob[XNONCE_LEN..],
                 aad,

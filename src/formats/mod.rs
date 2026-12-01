@@ -6,7 +6,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL},
 };
-use rand::{CryptoRng, RngCore};
+use rand::{CryptoRng, Rng};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -325,7 +325,7 @@ fn extract_openssh_capsule(pem: &str) -> Result<[u8; CAPSULE64_LEN]> {
 }
 
 /// Mint a honeytoken using ONLY `TaggantPubKey` (zero decryption privilege required).
-pub fn mint_canary<R: RngCore + CryptoRng>(
+pub fn mint_canary<R: Rng + CryptoRng>(
     rng: &mut R,
     pub_key: &PublicKey,
     profile: BaitProfile,

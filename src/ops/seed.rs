@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::PublicKey;
 
@@ -113,7 +112,7 @@ pub fn seed_target(
 
     let target_label = output_file.to_string_lossy().to_string();
     let epoch = current_epoch_minutes();
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
 
     let profiles = [
         BaitProfile::OpenaiProj,

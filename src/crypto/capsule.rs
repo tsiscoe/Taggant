@@ -16,7 +16,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
-use rand::{CryptoRng, RngCore};
+use rand::{CryptoRng, Rng};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
@@ -113,7 +113,7 @@ fn is_all_zero_32(bytes: &[u8; 32]) -> bool {
 
 /// Seal a 16-byte provenance payload into a 64-byte uniform `Elligator2` capsule using ONLY
 /// the recipient's `TaggantPubKey`.
-pub fn seal_capsule_64<R: RngCore + CryptoRng>(
+pub fn seal_capsule_64<R: Rng + CryptoRng>(
     rng: &mut R,
     pub_key: &PublicKey,
     ctx: &ProvenanceContext,
@@ -136,7 +136,7 @@ pub fn seal_capsule_64<R: RngCore + CryptoRng>(
     let mut plaintext = ctx.pack16();
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: &plaintext,
                 aad: ctx.profile_id.as_bytes(),
@@ -183,7 +183,7 @@ pub fn open_capsule_64(
         .map_err(|_| anyhow!("invalid ChaCha20-Poly1305 key"))?;
     let pt = cipher
         .decrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: &capsule[32..64],
                 aad: profile_id.as_bytes(),
@@ -218,7 +218,7 @@ pub fn open_capsule_64(
 }
 
 /// Seal a 12-byte provenance payload into a compact 60-byte `Elligator2` capsule (`github_pat_`).
-pub fn seal_capsule_60<R: RngCore + CryptoRng>(
+pub fn seal_capsule_60<R: Rng + CryptoRng>(
     rng: &mut R,
     pub_key: &PublicKey,
     ctx: &ProvenanceContext,
@@ -241,7 +241,7 @@ pub fn seal_capsule_60<R: RngCore + CryptoRng>(
     let mut plaintext = ctx.pack12();
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: &plaintext,
                 aad: ctx.profile_id.as_bytes(),
@@ -288,7 +288,7 @@ pub fn open_capsule_60(
         .map_err(|_| anyhow!("invalid ChaCha20-Poly1305 key"))?;
     let pt = cipher
         .decrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: &capsule[32..60],
                 aad: profile_id.as_bytes(),
