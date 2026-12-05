@@ -324,6 +324,57 @@ fn extract_openssh_capsule(pem: &str) -> Result<[u8; CAPSULE64_LEN]> {
     Ok(out)
 }
 
+pub const ANTHROPIC_TOKEN_MIN_LEN: usize = 8;
+pub const ANTHROPIC_TOKEN_MAX_LEN: usize = 256;
+
+/// Returns `true` iff `token` satisfies Anthropic's Inference Hooks token rules:
+/// 8..=256 printable ASCII characters, no whitespace, and none of `" \ / < > &`
+/// so JSON encoders never escape or alter the raw token bytes.
+pub fn is_anthropic_hook_safe_token(token: &str) -> bool {
+    (ANTHROPIC_TOKEN_MIN_LEN..=ANTHROPIC_TOKEN_MAX_LEN).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"\"\\/<>&".contains(&b))
+}
+
+/// Generate a CSPRNG Base62 refusal token (`len` clamped to `16..=64`) suitable for
+/// short directory filenames, Kubernetes secrets, and Anthropic pre-inference hooks.
+pub fn mint_short_refusal_token(len: usize) -> Result<String> {
+    let target_len = len.clamp(16, 64);
+    let mut rng = rand::rng();
+    let mut out = String::with_capacity(target_len);
+    let mut buf = [0u8; 1];
+    while out.len() < target_len {
+        rng.fill_bytes(&mut buf);
+        if buf[0] < 248 {
+            out.push(BASE62_ALPHABET[(buf[0] % 62) as usize] as char);
+        }
+    }
+    Ok(out)
+}
+
+/// Mint a honeytoken using ONLY `TaggantPubKey` and Taggant's internal OS CSPRNG.
+/// Decouples downstream crates from Taggant's `rand` crate version.
+pub fn mint_canary_os(
+    pub_key: &PublicKey,
+    profile: BaitProfile,
+    host: &str,
+    path: &str,
+    branch: &str,
+    epoch_minutes: u32,
+) -> Result<MintedToken> {
+    let mut rng = rand::rng();
+    mint_canary(
+        &mut rng,
+        pub_key,
+        profile,
+        host,
+        path,
+        branch,
+        epoch_minutes,
+    )
+}
+
 /// Mint a honeytoken using ONLY `TaggantPubKey` (zero decryption privilege required).
 pub fn mint_canary<R: Rng + CryptoRng>(
     rng: &mut R,

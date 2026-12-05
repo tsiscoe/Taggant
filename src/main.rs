@@ -14,10 +14,12 @@ use taggant::cli::{Cli, Commands};
 use taggant::crypto::{parse_public_key, parse_secret_key};
 use taggant::formats::{BaitProfile, mint_canary};
 use taggant::ops::{
+    hook_server::{HookServerConfig, serve_inference_hooks},
     scan::{run_autopsy, verify_fleet_directory},
+    screener::HoneytokenScreener,
     seed::{
-        current_epoch_minutes, record_minted_in_vault, resolve_default_host, resolve_git_branch,
-        seed_target,
+        ExtendedSeedOptions, current_epoch_minutes, record_minted_in_vault, resolve_default_host,
+        resolve_git_branch, seed_target_extended,
     },
     watch::serve_loopback_tripwire,
 };
@@ -211,6 +213,9 @@ fn main() -> Result<()> {
             host,
             branch,
             with_tripwire_port,
+            staggered_dir_decoys,
+            k8s_secret_out,
+            tokens_out,
         } => {
             let host_str = host.unwrap_or_else(resolve_default_host);
             let branch_str = branch.unwrap_or_else(|| resolve_git_branch(&target));
@@ -222,13 +227,19 @@ fn main() -> Result<()> {
                 (v.public_key(), Some(v))
             };
 
-            let report = seed_target(
+            let ext_opts = ExtendedSeedOptions {
+                staggered_dir_decoys,
+                k8s_secret_out,
+                tokens_registry_out: tokens_out,
+            };
+            let report = seed_target_extended(
                 &target,
                 &pk,
                 vault_opt.as_mut(),
                 &host_str,
                 &branch_str,
                 with_tripwire_port,
+                &ext_opts,
             )?;
 
             if cli.json {
@@ -241,6 +252,22 @@ fn main() -> Result<()> {
                 );
                 if let Some(url) = report.tripwire_url {
                     println!("Loopback Tripwire Bait URL: {url}");
+                }
+                if !report.staggered_decoy_files.is_empty() {
+                    println!(
+                        "Planted {} staggered directory decoy file(s)",
+                        report.staggered_decoy_files.len()
+                    );
+                }
+                if let Some(k8s) = report.k8s_secret_file {
+                    println!("Planted K8s Secret decoy: {}", k8s.display());
+                }
+                if let Some(reg) = report.tokens_registry_file {
+                    println!(
+                        "Exported {} new token(s) to registry: {}",
+                        report.exported_token_count,
+                        reg.display()
+                    );
                 }
             }
         }
@@ -333,6 +360,48 @@ fn main() -> Result<()> {
             let (_tx, rx) = watch::channel(false);
             eprintln!("Taggant loopback tripwire listening on http://{bind}");
             rt.block_on(serve_loopback_tripwire(bind, shared_vault, None, rx, true))?;
+        }
+
+        Commands::ServeHook {
+            tokens,
+            bind,
+            secret,
+            threads,
+            allow_cidr,
+            no_echo_token,
+            record_vault,
+        } => {
+            let screener = Arc::new(
+                HoneytokenScreener::from_file(&tokens, !no_echo_token)?
+                    .with_webhook_secrets(&secret)?,
+            );
+            let shared_vault = if record_vault {
+                Some(Arc::new(Mutex::new(open_vault(
+                    cli.vault,
+                    cli.keyring,
+                    true,
+                )?)))
+            } else {
+                None
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let (_tx, rx) = watch::channel(false);
+            eprintln!(
+                "taggant serve-hook: {} token(s), listening on http://{bind}, threads: {}, echo_token: {}",
+                screener.token_count(),
+                threads.max(1),
+                screener.echo_token(),
+            );
+            let cfg = HookServerConfig {
+                bind,
+                max_concurrency: threads.max(1),
+                allow_cidrs: allow_cidr,
+                require_signature: true,
+                log_to_stderr: true,
+            };
+            rt.block_on(serve_inference_hooks(cfg, screener, shared_vault, None, rx))?;
         }
 
         Commands::Tui { autopsy_file } => {

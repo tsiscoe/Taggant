@@ -23,12 +23,15 @@ use taggant::crypto::elligator::{
 };
 use taggant::crypto::fe25519::Fe25519;
 use taggant::formats::{
-    BaitProfile, decode_base62_fixed, encode_base62_fixed, mint_canary, stateless_autopsy_scan,
+    BaitProfile, decode_base62_fixed, encode_base62_fixed, is_anthropic_hook_safe_token,
+    mint_canary, mint_canary_os, mint_short_refusal_token, stateless_autopsy_scan,
     verify_github_classic_crc,
 };
 use taggant::ops::{
+    hook_server::{HookServerConfig, IpCidr, serve_inference_hooks},
     scan::{run_autopsy, verify_fleet_directory},
-    seed::seed_target,
+    screener::{HoneytokenScreener, hmac_sha256, sign_standard_webhook},
+    seed::{ExtendedSeedOptions, seed_target, seed_target_extended},
     watch::serve_loopback_tripwire,
 };
 use taggant::tui::{
@@ -483,4 +486,315 @@ fn test_keypair_deterministic_seed_matches_static_secret() {
     let kp = TaggantKeypair::from_secret_bytes(raw);
     let sk2 = StaticSecret::from(raw);
     assert_eq!(kp.pub_key.as_bytes(), PublicKey::from(&sk2).as_bytes());
+}
+
+#[test]
+fn test_rfc4231_hmac_sha256_and_screener_token_hygiene() {
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    assert_eq!(
+        hex::encode(mac),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // Token hygiene rules matching anthropics/honeytokens
+    assert!(!is_anthropic_hook_safe_token("short77"));
+    assert!(!is_anthropic_hook_safe_token(&"a".repeat(257)));
+    assert!(!is_anthropic_hook_safe_token("has space_1234"));
+    for bad in [
+        "bad\"quote_123",
+        "bad\\slash_123",
+        "bad/fwd_12345",
+        "bad<lt_12345",
+        "bad>gt_12345",
+        "bad&amp_1234",
+    ] {
+        assert!(
+            !is_anthropic_hook_safe_token(bad),
+            "should reject unsafe token: {bad}"
+        );
+    }
+
+    let kp = TaggantKeypair::generate();
+    let oai = mint_canary_os(
+        &kp.pub_key,
+        BaitProfile::OpenaiProj,
+        "turing",
+        ".env",
+        "main",
+        100,
+    )
+    .unwrap();
+    let ant = mint_canary_os(
+        &kp.pub_key,
+        BaitProfile::AnthropicApi,
+        "turing",
+        ".env",
+        "main",
+        100,
+    )
+    .unwrap();
+    let pat = mint_canary_os(
+        &kp.pub_key,
+        BaitProfile::GithubPat,
+        "turing",
+        ".env",
+        "main",
+        100,
+    )
+    .unwrap();
+    let short_tok = mint_short_refusal_token(24).unwrap();
+    assert!(is_anthropic_hook_safe_token(&oai.primary_secret));
+    assert!(is_anthropic_hook_safe_token(&ant.primary_secret));
+    assert!(is_anthropic_hook_safe_token(&pat.primary_secret));
+    assert!(is_anthropic_hook_safe_token(&short_tok));
+
+    let lines = format!("# comment line\n\n{}\n{}\n", oai.primary_secret, short_tok);
+    let secret_new = b"super-secret-key-new-rotation-01";
+    let secret_old = b"super-secret-key-old-rotation-00";
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    let env_secrets = format!(
+        "whsec_{} whsec_{}",
+        B64.encode(secret_new),
+        B64.encode(secret_old)
+    );
+
+    let echo_screener = HoneytokenScreener::from_token_lines(&lines, true)
+        .unwrap()
+        .with_webhook_secrets(&env_secrets)
+        .unwrap();
+    let no_echo_screener = HoneytokenScreener::from_token_lines(&lines, false)
+        .unwrap()
+        .with_webhook_secrets(&env_secrets)
+        .unwrap();
+
+    assert!(echo_screener.scan(b"clean prompt payload").is_none());
+    let hit_echo = echo_screener
+        .scan(format!("leak={}", short_tok).as_bytes())
+        .expect("should hit short token");
+    assert_eq!(hit_echo.reference_id, "canary-2");
+    assert_eq!(
+        hit_echo.verdict_json,
+        format!(
+            r#"{{"action":"deny","deny_reason":"This request contains a string your organization has blocked: {}","reference_id":"canary-2"}}"#,
+            short_tok
+        )
+    );
+
+    let hit_no_echo = no_echo_screener
+        .scan(format!("leak={}", short_tok).as_bytes())
+        .expect("should hit without echo");
+    assert_eq!(
+        hit_no_echo.verdict_json,
+        r#"{"action":"deny","deny_reason":"This request contains a string your organization has blocked.","reference_id":"canary-2"}"#
+    );
+
+    // Dual-secret rolling verification + replay window bounds
+    let now = 1_800_000_000u64;
+    let body = br#"{"messages":[{"role":"user","content":"hello"}]}"#;
+    let sig_new = sign_standard_webhook(secret_new, "msg_1", &now.to_string(), body);
+    let sig_old = sign_standard_webhook(secret_old, "msg_1", &now.to_string(), body);
+    assert!(echo_screener.verify_webhook_signature("msg_1", &now.to_string(), &sig_new, body, now));
+    assert!(echo_screener.verify_webhook_signature("msg_1", &now.to_string(), &sig_old, body, now));
+    assert!(!echo_screener.verify_webhook_signature(
+        "msg_1",
+        &(now - 301).to_string(),
+        &sig_new,
+        body,
+        now
+    ));
+    assert!(!echo_screener.verify_webhook_signature(
+        "msg_1",
+        &now.to_string(),
+        "v1,AAAA",
+        body,
+        now
+    ));
+}
+
+async fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw).await.unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    resp
+}
+
+#[tokio::test]
+async fn test_serve_inference_hooks_protocol_allow_deny_cidr_and_vault() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("vault").join("taggant.db");
+    let vault = TaggantVault::open_with_passphrase(&db_path, b"hook-pass", true).unwrap();
+    let pub_key = vault.public_key();
+    let shared_vault = Arc::new(Mutex::new(vault));
+
+    let seeded_dir = dir.path().join("workspace");
+    let tokens_file = dir.path().join("private").join("tokens.txt");
+    let k8s_file = dir.path().join("workspace").join("k8s-staging-secret.yaml");
+    let seed_report = seed_target_extended(
+        &seeded_dir,
+        &pub_key,
+        None,
+        "turing",
+        "feat/test",
+        None,
+        &ExtendedSeedOptions {
+            staggered_dir_decoys: 6,
+            k8s_secret_out: Some(k8s_file.clone()),
+            tokens_registry_out: Some(tokens_file.clone()),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(seed_report.staggered_decoy_files.len(), 6);
+    assert!(k8s_file.exists());
+    assert!(tokens_file.exists());
+    assert!(seed_report.exported_token_count >= 12);
+
+    // Confirm staggered filenames span low/mid/high ASCII buckets & distinct mtimes
+    let names: Vec<String> = seed_report
+        .staggered_decoy_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert!(names.iter().any(|n| n.starts_with('.')));
+    assert!(names.iter().any(|n| n.starts_with("00_")));
+    assert!(names.iter().any(|n| n.starts_with("z_")));
+    let m0 = std::fs::metadata(&seed_report.staggered_decoy_files[0])
+        .unwrap()
+        .modified()
+        .unwrap();
+    let m5 = std::fs::metadata(&seed_report.staggered_decoy_files[5])
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(m5 > m0, "staggered mtimes must differ");
+
+    let secret_bytes = b"anthropic-hook-signing-key-32byt";
+    let secret_env = format!("whsec_{}", B64.encode(secret_bytes));
+    let screener = Arc::new(
+        HoneytokenScreener::from_file(&tokens_file, true)
+            .unwrap()
+            .with_webhook_secrets(&secret_env)
+            .unwrap(),
+    );
+
+    // Every staggered decoy file and the K8s Secret YAML must trigger the screener!
+    for decoy_path in &seed_report.staggered_decoy_files {
+        let decoy_body = std::fs::read(decoy_path).unwrap();
+        assert!(
+            screener.scan(&decoy_body).is_some(),
+            "staggered decoy {} did not trigger screener",
+            decoy_path.display()
+        );
+    }
+    let k8s_bytes = std::fs::read(&k8s_file).unwrap();
+    assert!(screener.scan(&k8s_bytes).is_some());
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = HookServerConfig {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        max_concurrency: 4,
+        allow_cidrs: vec!["127.0.0.0/8".to_string()],
+        require_signature: true,
+        log_to_stderr: false,
+    };
+    let srv_handle = tokio::spawn(serve_inference_hooks(
+        cfg,
+        Arc::clone(&screener),
+        Some(Arc::clone(&shared_vault)),
+        Some(ready_tx),
+        shutdown_rx,
+    ));
+    let bound_addr = ready_rx.await.unwrap();
+
+    // 1. Clean signed POST -> 200 {"action":"allow"}
+    let now_str = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let clean_body = br#"{"transcript":"safe tool output"}"#;
+    let clean_sig = sign_standard_webhook(secret_bytes, "wh_clean", &now_str, clean_body);
+    let clean_req = format!(
+        "POST /hook HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nwebhook-id: wh_clean\r\nwebhook-timestamp: {}\r\nwebhook-signature: {}\r\n\r\n{}",
+        clean_body.len(),
+        now_str,
+        clean_sig,
+        std::str::from_utf8(clean_body).unwrap()
+    );
+    let r1 = send_raw_http(bound_addr, clean_req.as_bytes()).await;
+    assert!(r1.starts_with("HTTP/1.1 200 OK"));
+    assert!(r1.ends_with(r#"{"action":"allow"}"#));
+
+    // 2. Signed POST containing a seeded decoy -> 200 {"action":"deny",...} + vault alert
+    let k8s_text = String::from_utf8(k8s_bytes).unwrap();
+    let leaked_tok = k8s_text
+        .lines()
+        .find_map(|l| l.split('"').nth(1))
+        .unwrap()
+        .to_string();
+    let dirty_body = format!(r#"{{"transcript":"found key {leaked_tok}"}}"#);
+    let dirty_sig =
+        sign_standard_webhook(secret_bytes, "wh_dirty", &now_str, dirty_body.as_bytes());
+    let dirty_req = format!(
+        "POST /hook HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nwebhook-id: wh_dirty\r\nwebhook-timestamp: {}\r\nwebhook-signature: {}\r\n\r\n{}",
+        dirty_body.len(),
+        now_str,
+        dirty_sig,
+        dirty_body
+    );
+    let r2 = send_raw_http(bound_addr, dirty_req.as_bytes()).await;
+    assert!(r2.starts_with("HTTP/1.1 200 OK"));
+    assert!(r2.contains(r#""action":"deny""#));
+    assert!(r2.contains(&leaked_tok));
+
+    // 3. Protocol rejections: GET -> 405, Transfer-Encoding -> 411, gzip -> 415, bad sig -> 401
+    let r_get = send_raw_http(bound_addr, b"GET /hook HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(r_get.starts_with("HTTP/1.1 405"));
+    let r_te = send_raw_http(
+        bound_addr,
+        b"POST /hook HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(r_te.starts_with("HTTP/1.1 411"));
+    let r_ce = send_raw_http(
+        bound_addr,
+        b"POST /hook HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(r_ce.starts_with("HTTP/1.1 415"));
+    let r_bad_sig = send_raw_http(
+        bound_addr,
+        b"POST /hook HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nwebhook-id: x\r\nwebhook-timestamp: 1\r\nwebhook-signature: v1,AAAA\r\n\r\n{}",
+    )
+    .await;
+    assert!(r_bad_sig.starts_with("HTTP/1.1 401"));
+
+    // 4. CIDR mismatch test
+    assert!(
+        IpCidr::parse("160.79.106.0/24")
+            .unwrap()
+            .contains("160.79.106.42".parse().unwrap())
+    );
+    assert!(
+        !IpCidr::parse("160.79.106.0/24")
+            .unwrap()
+            .contains("127.0.0.1".parse().unwrap())
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_handle.await;
+
+    // Verify vault recorded the hook hit WITHOUT storing raw token bytes
+    let guard = shared_vault.lock().unwrap();
+    let alerts = guard.list_tripwire_alerts(10).unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].profile, "anthropic-inference-hook");
+    assert_ne!(alerts[0].token_preview, leaked_tok);
+    assert!(guard.verify_alert_chain().unwrap().valid);
 }
