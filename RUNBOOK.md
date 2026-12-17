@@ -94,9 +94,13 @@ Mint a single token using only the public key (no vault decryption required):
 .\target\release\taggant.exe mint --profile openai-proj --pub-key .\taggant.pub --host "node-alpha" --path ".env.staging" --branch "main"
 ```
 
-Or seed a decoy file with an embedded loopback tripwire URL:
+Or seed a decoy file with an embedded loopback tripwire URL. Note: `--pub-key` seeding is vaultless and does **not** record custody entries or context-label mappings in `taggant.db`—under public-key-only seeding, Step 6 `autopsy` returns hashed provenance tags instead of exact labels and `verify-fleet` classifies Tier-2 Vault-Indexed decoys (GitHub-classic / AWS) as unregistered secrets. Use `--keyring` (vault-backed seeding, omitting `--pub-key`) when full autopsy labels and `verify-fleet` matching are required:
 
 ```powershell
+# Vault-backed seeding (required for exact autopsy labels and verify-fleet Tier-2 matching):
+.\target\release\taggant.exe seed --keyring --target C:\GitHome\scratch\bait --host "node-alpha" --branch "main" --with-tripwire-port 19470
+
+# Or public-key-only seeding (no vault decryption; hashed autopsy tags only):
 .\target\release\taggant.exe seed --target C:\GitHome\scratch\bait --pub-key .\taggant.pub --host "node-alpha" --branch "main" --with-tripwire-port 19470
 ```
 
